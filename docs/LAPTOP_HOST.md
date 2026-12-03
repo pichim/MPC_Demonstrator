@@ -100,7 +100,7 @@ and 1.127 ms under FIFO 50. The FIFO run skipped zero releases. These are
 bench measurements, and longer runs under the intended workload are needed
 to characterize the timing tails. CPU pinning gave mixed results on this laptop.
 
-The five-minute comparison used the same temporary build in both runs,
+The 2026-11-27 five-minute comparison used the same temporary build in both runs,
 without CPU pinning, at 1 kHz and 15 MHz SPI. The Pi powered the Nucleo through
 ST-LINK and the laptop exchanged frames through the CH347T. Both runs completed
 300,000 valid exchanges with motor enable off.
@@ -116,6 +116,88 @@ ST-LINK and the laptop exchanged frames through the CH347T. Both runs completed
 
 The longest FIFO interval included a 4.920 ms SPI call. The log measures
 the time inside that call, and the cause of the delay remains unknown.
+
+## PREEMPT_RT trial (2026-12-03)
+
+The Lenovo T14 ran Ubuntu 24.04.5 with `7.0.0-44-generic` and
+`7.0.0-44-realtime`. The RT boot reported `1` in `/sys/kernel/realtime`.
+The tests used the CH347T at 15 MHz, a 1 kHz host target, the split-power
+wiring described above, and zero setpoint with motor enable off.
+
+A 20-second normal-scheduling check on generic completed 20,000 exchanges
+with zero skipped releases and a 1.4825 ms maximum completion interval.
+The corresponding RT check completed 20,000 exchanges with six skips and
+a 3.2958 ms maximum. An RT FIFO 50 run that ended after 24.0725 s recorded
+24,067 replies, six skips, and four intervals over 2 ms. The full run below
+provides the five-minute comparison.
+
+The laptop runs below used unpinned FIFO 50. The generic baseline is from
+2026-11-27, so this is a comparison of two runs on different days. The
+[Pi 5 reference](https://github.com/pichim/MPC_Demonstrator/blob/536a60d/docs/DEVELOPMENT.md#pi-laptop-comparison)
+used native SPI at a requested 30 MHz and FIFO 50 on isolated CPU 3.
+
+| Metric | Laptop generic | Laptop PREEMPT_RT | Pi 5 native SPI |
+| --- | ---: | ---: | ---: |
+| Valid replies | 300,000 | 300,000 | 300,000 |
+| Skipped releases | 9 | 0 | 0 |
+| Completion interval p99.9 | 1.1536 ms | 1.1844 ms | 1.0023 ms |
+| Completion interval p99.99 | 1.2679 ms | 1.2213 ms | 1.0091 ms |
+| Completion intervals over 2 ms | 4 | 0 | 0 |
+| Longest completion interval | 5.7029 ms | 1.4008 ms | 1.0217 ms |
+| Mean SPI call | 241.6 µs | 365.2 µs | 62.1 µs |
+| Longest SPI call | 4,920.2 µs | 773.3 µs | 88.6 µs |
+| Process CPU usage (one core) | 15.88% | 20.42% | 1.23% |
+
+The full RT run took 299.9996 s. Its longest interval was at cycle 231,702,
+with a 773.3 µs SPI call. The RT run had fewer late outliers, with a slightly
+higher p99.9 and a slower mean SPI call. The short runs also show variation
+between runs. These measurements establish observed disabled communication
+timing. The next comparison should run the same MPC workload on the laptop
+and Pi with motor output forced off, and record solver time, total cycle work,
+and skipped releases. The laptop averaged about 303 µs more communication
+time per cycle than the Pi. Measure whether the laptop saves that time in the
+solver and how often either setup overruns the period.
+
+The full RT CSV and stderr from this trial are in the local, Git-ignored
+`host/build/rt-bench.UQFu7X/rt-fifo-full.VhW5PV/` directory. A full run has
+300,001 CSV lines including the header. Check stderr separately for skipped
+releases and transport errors.
+
+### Kernel selection
+
+The optional RT HWE package on this Ubuntu 24.04 laptop is
+`linux-realtime-hwe-24.04`. The machine was already entitled through Ubuntu
+Pro. Enabling its RT repository conflicts with Livepatch. See
+[Canonical's installation guide](https://ubuntu.com/pro-client/docs/en/latest/howtoguides/enable_realtime_kernel/).
+Switching kernels requires a reboot. Select FIFO separately with `chrt -f 50`
+when launching the benchmark.
+
+After the trial, generic was restored as the default while keeping RT
+installed. This laptop's GRUB uses `GRUB_DEFAULT=0`. The following drop-in
+puts generic kernels first without pinning a kernel version.
+
+```sh
+printf '%s\n' 'GRUB_FLAVOUR_ORDER="generic realtime"' |
+  sudo tee /etc/default/grub.d/99-prefer-generic.cfg >/dev/null &&
+sudo update-grub &&
+sudo awk '$1 ~ /^linux(efi)?$/ { print "Default kernel:", $2; exit }' /boot/grub/grub.cfg
+```
+
+The generated first entry was verified as `/boot/vmlinuz-7.0.0-44-generic`.
+Check the active kernel after reboot with `uname -r`. To run another RT
+trial, select the realtime entry under **Advanced options for Ubuntu** for
+that boot.
+
+### Transport options
+
+If the solver comparison shows that communication limits the laptop, test
+direct wired Ethernet to the Pi as an SPI gateway before buying an adapter.
+Keep the solver on the laptop, use one numbered request and response per
+cycle, and measure both the laptop round trip and the Pi SPI call. The
+Nucleo can keep the existing 18-byte protocol. A USB replacement should
+handle CS assertion, at least 30 µs before the first clock, the full-duplex
+burst, and CS release on the adapter. The Ethernet path and alternative
+adapters discussed during the trial remain untested.
 
 ## Higher host rates
 
