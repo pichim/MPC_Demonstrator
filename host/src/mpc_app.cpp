@@ -29,6 +29,8 @@
 #include "spi_nss.h"
 #include "mpc_solver.hpp"
 #include "mpc_solver_iRef.hpp"
+#include "mpc_solver_csv.hpp"        
+#include "mpc_solver_iRef_csv.hpp"
 #include "csv_utils.hpp"
 #include "pathPlanner.hpp"
 #include "matrices_prep.hpp"
@@ -235,8 +237,9 @@ void sleep_until(long long deadline)
         throw std::system_error(error, std::generic_category(), "clock_nanosleep");
 }
 
+
 template <class C>
-std::unique_ptr<C> make_controller(const std::string &dir)
+std::unique_ptr<C> make_controller_csv(const std::string &dir, const char *gainFile = "Mgain.csv")
 {
     Eigen::MatrixXd H      = loadMatrixCSV(dir + "/H.csv").cast<double>();
     Eigen::MatrixXd Aineq  = loadMatrixCSV(dir + "/Aineq.csv").cast<double>();
@@ -251,17 +254,17 @@ std::unique_ptr<C> make_controller(const std::string &dir)
     Eigen::MatrixXd Aaug   = loadMatrixCSV(dir + "/Aaug.csv").cast<double>();
     Eigen::VectorXd Baug   = loadVectorCSV(dir + "/Baug.csv").cast<double>();
     Eigen::MatrixXd Caug   = loadMatrixCSV(dir + "/Caug.csv").cast<double>();
-    Eigen::MatrixXd Lgain  = loadMatrixCSV(dir + "/Lgain.csv").cast<double>();
+    Eigen::MatrixXd Gain   = loadMatrixCSV(dir + "/" + gainFile).cast<double>();
     CsvTable meta = loadCsvTable(dir + "/meta.csv");
     const double umx = meta.rows[0][colIndex(meta, "umx")];
-    return std::make_unique<C>(H, Aineq, Fx, Fu0, Fd, Fr, Ex, Eu0, Ed, bconst, umx, Aaug, Baug, Caug, Lgain);
+    return std::make_unique<C>(H, Aineq, Fx, Fu0, Fd, Fr, Ex, Eu0, Ed, bconst, umx, Aaug, Baug, Caug, Gain);
 }
 
 template <class C>
-std::unique_ptr<C> make_controller(const mpc_prep::Matrices &m)
+std::unique_ptr<C> make_controller_mat(const mpc_prep::Matrices &m)
 {
     return std::make_unique<C>(m.H, m.Aineq, m.Fx, m.Fu0, m.Fd, m.Fr, m.Ex, m.Eu0, m.Ed,
-                               m.bconst, m.umx, m.Aaug, m.Baug, m.Caug, m.Lgain);
+                               m.bconst, m.umx, m.Aaug, m.Baug, m.Caug, m.Mgain);
 }
 
 void run(NssSPI &spi)
@@ -277,6 +280,12 @@ void run(NssSPI &spi)
     int state = IDLE;
     std::unique_ptr<MpcController> ctrl_v;
     std::unique_ptr<MpcControllerCurr> ctrl_i;
+    std::unique_ptr<MpcControllerCSV> ctrl_v_old;
+    std::unique_ptr<MpcControllerCurrCSV> ctrl_i_old;
+    auto reset_all = [&]() {
+        ctrl_v.reset(); ctrl_i.reset();
+        ctrl_v_old.reset(); ctrl_i_old.reset();
+    };
     Config run_cfg;
     planner::Reference ref;
     double theta0 = 0.0;
@@ -292,8 +301,7 @@ void run(NssSPI &spi)
         post_error(why);
         state = FAULT;
         g_state = FAULT;
-        ctrl_v.reset();
-        ctrl_i.reset();
+        reset_all();
     };
 
     while (!g_stop) {
@@ -314,30 +322,31 @@ void run(NssSPI &spi)
             }
             if (cmd == Cmd::Estop) {
                 state = FAULT; g_state = FAULT;
-                ctrl_v.reset(); ctrl_i.reset();
+                reset_all();
             } else if (cmd == Cmd::Stop) {
                 state = IDLE; g_state = IDLE;
-                ctrl_v.reset(); ctrl_i.reset();
+                reset_all();
             } else if (cmd == Cmd::Start && state != RUNNING) {
                 try {
                     run_cfg = cfg;
                     run_cfg.params.Np = MpcController::Np;
                     run_cfg.params.Nc = MpcController::Nc;
+                    run_cfg.params.D  = MpcController::ND;
                     run_cfg.params_curr.Np = MpcControllerCurr::Np;
                     run_cfg.params_curr.Nc = MpcControllerCurr::Nc;
+                    run_cfg.params_curr.D  = MpcControllerCurr::ND;
                     const std::string root = g_matrix_root;
+                    reset_all();
                     if (run_cfg.mode == 1) {
                         if (run_cfg.use_csv)
-                            ctrl_v = make_controller<MpcController>(root + "/mpc_matrices");
+                            ctrl_v_old = make_controller_csv<MpcControllerCSV>(root + "/mpc_matrices", "Lgain.csv");
                         else
-                            ctrl_v = make_controller<MpcController>(mpc_prep::compute(run_cfg.params));
-                        ctrl_i.reset();
+                            ctrl_v = make_controller_mat<MpcController>(mpc_prep::compute(run_cfg.params));
                     } else {
                         if (run_cfg.use_csv)
-                            ctrl_i = make_controller<MpcControllerCurr>(root + "/mpc_matrices_curr");
+                            ctrl_i_old = make_controller_csv<MpcControllerCurrCSV>(root + "/mpc_matrices_curr", "Lgain.csv");
                         else
-                            ctrl_i = make_controller<MpcControllerCurr>(mpc_prep_curr::compute(run_cfg.params_curr));
-                        ctrl_v.reset();
+                            ctrl_i = make_controller_mat<MpcControllerCurr>(mpc_prep_curr::compute(run_cfg.params_curr));
                     }
 
                     planner::Params pp;
@@ -374,11 +383,10 @@ void run(NssSPI &spi)
             const planner::Output ro = ref.step(tr, position);
 
             Eigen::VectorXd rprev;
-            if (run_cfg.mode == 1) {
-                rprev.resize(MpcController::Np);
-            } else {
-                rprev.resize(MpcControllerCurr::Np);
-            }
+            if (run_cfg.mode == 1)
+                rprev.resize(run_cfg.use_csv ? MpcControllerCSV::Np : MpcController::Np);
+            else
+                rprev.resize(run_cfg.use_csv ? MpcControllerCurrCSV::Np : MpcControllerCurr::Np);
 
             bool reference_done = false;
 
@@ -419,8 +427,7 @@ void run(NssSPI &spi)
             if (reference_done) {
                 state = IDLE;
                 g_state = IDLE;
-                ctrl_v.reset();
-                ctrl_i.reset();
+                reset_all();
             }
             else {
                 const auto t0_mpc = monotonic_ns();
@@ -429,22 +436,20 @@ void run(NssSPI &spi)
                 int iters;
                 int flt;
 
-                if (run_cfg.mode == 1) {
-                    auto res = ctrl_v->step(
-                        Eigen::Vector2d(meas[1], position),
-                        rprev
-                    );
-
+                auto take = [&](const auto &res) {
                     u_apply = res.u_apply;
                     iters = res.iters;
                     flt = res.fault;
+                };
+                const Eigen::Vector2d ym(meas[1], position);
+
+                if (run_cfg.mode == 1) {
+                    if (run_cfg.use_csv) take(ctrl_v_old->step(ym, rprev));
+                    else                 take(ctrl_v->step(ym, rprev));
                 }
                 else {
-                    auto res = ctrl_i->step(position, rprev);
-
-                    u_apply = res.u_apply;
-                    iters = res.iters;
-                    flt = res.fault;
+                    if (run_cfg.use_csv) take(ctrl_i_old->step(position, rprev));
+                    else                 take(ctrl_i->step(position, rprev));
                 }
 
                 mpc_us = (monotonic_ns() - t0_mpc) / 1e3;
@@ -472,6 +477,11 @@ void run(NssSPI &spi)
 
                     if (!enabled) {
                         setpoint = 0.0f;
+                    }
+
+                    if (!run_cfg.use_csv) {
+                        if (run_cfg.mode == 1) ctrl_v->setApplied(setpoint);
+                        else                   ctrl_i->setApplied(setpoint);
                     }
                 }
             }

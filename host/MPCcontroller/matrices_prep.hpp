@@ -11,6 +11,7 @@ struct Params {
     double Ts = 1e-3;
     int Np = 20;
     int Nc = 5;
+    int D  = 1;                 
 
     double L = 1.31e-3;
     double R = 4.532;
@@ -23,6 +24,7 @@ struct Params {
     double Rw = 0.6548;
     Eigen::Vector4d Qndiag = Eigen::Vector4d(0.08917, 5.594e-07, 1.177e-05, 2.763e-08);
     Eigen::Vector2d Rndiag = Eigen::Vector2d(3.265e-06, 3.475e-08);
+    double Qdelay = 1e-9;
 
     double Wslack = 1e4;
     double imx = 1.0;
@@ -30,7 +32,7 @@ struct Params {
 };
 
 struct Matrices {
-    Eigen::MatrixXd H, Aineq, Fx, Fr, Ex, Aaug, Caug, Lgain;
+    Eigen::MatrixXd H, Aineq, Fx, Fr, Ex, Aaug, Caug, Lgain, Mgain;
     Eigen::VectorXd Fu0, Fd, Eu0, Ed, bconst, Baug;
     double umx = 0.0;
 };
@@ -84,18 +86,22 @@ inline Eigen::MatrixXd filterRiccati(const Eigen::MatrixXd &A, const Eigen::Matr
 
 inline Matrices compute(const Params &p)
 {
-    if (p.Nc < 1 || p.Np < p.Nc || p.Ts <= 0 || p.L <= 0 || p.R <= 0 || p.k_m == 0 ||
-        p.J_M + p.J_L <= 0 || p.Rw <= 0 || p.Wslack <= 0 || p.imx <= 0 || p.umx <= 0 || p.b < 0)
+    if (p.Nc < 1 || p.Np < p.Nc || p.D < 0 || p.Ts <= 0 || p.L <= 0 || p.R <= 0 || p.k_m == 0 ||
+        p.J_M + p.J_L <= 0 || p.Rw <= 0 || p.Wslack <= 0 || p.imx <= 0 || p.umx <= 0 || p.b < 0 ||
+        p.Qdelay <= 0)
         throw std::invalid_argument("matrices_preparation: invalid parameter");
 
     using Eigen::MatrixXd;
     using Eigen::VectorXd;
 
-    const int Np = p.Np;
-    const int Nc = p.Nc;
-    const int nx = 3;
+    const int Np  = p.Np;
+    const int Nc  = p.Nc;
+    const int D   = p.D;
+    const int nxp = 3;         
+    const int n   = nxp + D;   
+    const int na  = n + 1;      
     const double J = p.J_M + p.J_L;
-
+  
     MatrixXd Ac(3, 3), Mc = MatrixXd::Zero(5, 5);
     Ac << -p.R / p.L, -p.k_m / p.L, 0,
            p.k_m / J, -p.b / J,     0,
@@ -105,24 +111,45 @@ inline Matrices compute(const Params &p)
     Mc(1, 4) = -1.0 / J;
     const MatrixXd Md = expm(Mc * p.Ts);
 
-    const MatrixXd A = Md.topLeftCorner(nx, nx);
-    const VectorXd B = Md.block(0, nx, nx, 1);
-    const VectorXd Bd = Md.block(0, nx + 1, nx, 1);
+    const MatrixXd A  = Md.topLeftCorner(nxp, nxp);
+    const VectorXd B  = Md.block(0, nxp, nxp, 1);
+    const VectorXd Bd = Md.block(0, nxp + 1, nxp, 1);
+
+    MatrixXd As = MatrixXd::Zero(n, n);
+    VectorXd Bs = VectorXd::Zero(n), Bds = VectorXd::Zero(n);
+    if (D == 0) {
+        As = A;
+        Bs = B;
+        Bds = Bd;
+    } else {
+        As.topLeftCorner(nxp, nxp) = A;
+        As.block(0, nxp, nxp, 1) = B;                      
+        for (int i = 0; i < D - 1; ++i) As(nxp + i, nxp + i + 1) = 1.0;  
+        Bs(n - 1) = 1.0;                                  
+        Bds.head(nxp) = Bd;
+    }
 
     std::vector<MatrixXd> pw(Np);
-    pw[0] = MatrixXd::Identity(nx, nx);
-    for (int k = 1; k < Np; ++k) pw[k] = A * pw[k - 1];
+    std::vector<VectorXd> pwB(Np);       
+    pw[0] = MatrixXd::Identity(n, n);
+    for (int k = 1; k < Np; ++k) pw[k] = As * pw[k - 1];
+    for (int k = 0; k < Np; ++k) {
+        const VectorXd t = pw[k] * Bs;
+        pwB[k] = t.head(nxp);
+    }
 
-    MatrixXd Sx(nx * Np, nx), SuFull = MatrixXd::Zero(nx * Np, Np);
-    VectorXd Su0(nx * Np), Sd(nx * Np);
-    MatrixXd Asum = MatrixXd::Zero(nx, nx);
+    MatrixXd Sx(nxp * Np, n), SuFull = MatrixXd::Zero(nxp * Np, Np);
+    VectorXd Sd(nxp * Np);
+    MatrixXd Asum = MatrixXd::Zero(n, n);
     for (int kk = 1; kk <= Np; ++kk) {
-        const int r = (kk - 1) * nx;
-        Sx.block(r, 0, nx, nx) = A * pw[kk - 1];
-        Su0.segment(r, nx) = pw[kk - 1] * B;
+        const int r = (kk - 1) * nxp;
+        const MatrixXd Ak = As * pw[kk - 1];              
+        Sx.block(r, 0, nxp, n) = Ak.topRows(nxp);
         Asum += pw[kk - 1];
-        Sd.segment(r, nx) = Asum * Bd;
-        for (int jj = 1; jj < kk; ++jj) SuFull.block(r, jj - 1, nx, 1) = pw[kk - jj - 1] * B;
+        const VectorXd dd = Asum * Bds;
+        Sd.segment(r, nxp) = dd.head(nxp);
+       
+        for (int m = 0; m < kk; ++m) SuFull.block(r, m, nxp, 1) = pwB[kk - 1 - m];
     }
 
     MatrixXd Tu = MatrixXd::Zero(Np, Nc);
@@ -131,11 +158,11 @@ inline Matrices compute(const Params &p)
 
     const MatrixXd Su = SuFull * Tu;
 
-    MatrixXd Csel = MatrixXd::Zero(Np, nx * Np);
-    MatrixXd Qbar = MatrixXd::Zero(nx * Np, nx * Np);
+    MatrixXd Csel = MatrixXd::Zero(Np, nxp * Np);
+    MatrixXd Qbar = MatrixXd::Zero(nxp * Np, nxp * Np);
     for (int k = 0; k < Np; ++k) {
-        Csel(k, nx * k) = 1.0;
-        for (int i = 0; i < nx; ++i) Qbar(nx * k + i, nx * k + i) = p.Qdiag(i);
+        Csel(k, nxp * k) = 1.0;
+        for (int i = 0; i < nxp; ++i) Qbar(nxp * k + i, nxp * k + i) = p.Qdiag(i);
     }
     const MatrixXd Rwbar = p.Rw * MatrixXd::Identity(Nc, Nc);
 
@@ -155,37 +182,34 @@ inline Matrices compute(const Params &p)
     m.H = 0.5 * (m.H + m.H.transpose());
     m.H += 1e-9 * m.H.diagonal().maxCoeff() * MatrixXd::Identity(Nc + Np, Nc + Np);
 
-    m.Fx = 2.0 * SuT_Qbar * Sx;
-    m.Fu0 = 2.0 * SuT_Qbar * Su0 - 2.0 * Dd.transpose() * Rwbar * e1;
-    m.Fd = 2.0 * SuT_Qbar * Sd;
-    m.Fr = -2.0 * SuT_Qbar;
+    m.Fx  = 2.0 * SuT_Qbar * Sx;                                   
+    m.Fu0 = -2.0 * Dd.transpose() * Rwbar * e1;                    
+    m.Fd  = 2.0 * SuT_Qbar * Sd;
+    m.Fr  = -2.0 * SuT_Qbar;                                      
 
     const MatrixXd CselSu = Csel * Su;
     const MatrixXd CselSx = Csel * Sx;
-    const VectorXd CselSu0 = Csel * Su0;
     const VectorXd CselSd = Csel * Sd;
     const MatrixXd INp = MatrixXd::Identity(Np, Np);
     const MatrixXd INc = MatrixXd::Identity(Nc, Nc);
 
     const int MM = 3 * Np + 2 * Nc;
     m.Aineq = MatrixXd::Zero(MM, Nc + Np);
-    m.Ex = MatrixXd::Zero(MM, nx);
-    m.Eu0 = VectorXd::Zero(MM);
+    m.Ex = MatrixXd::Zero(MM, n);
+    m.Eu0 = VectorXd::Zero(MM);                                   
     m.Ed = VectorXd::Zero(MM);
     m.bconst = VectorXd::Zero(MM);
 
     int r = 0;
     m.Aineq.block(r, 0, Np, Nc) = CselSu;
     m.Aineq.block(r, Nc, Np, Np) = -INp;
-    m.Ex.block(r, 0, Np, nx) = -CselSx;
-    m.Eu0.segment(r, Np) = -CselSu0;
+    m.Ex.block(r, 0, Np, n) = -CselSx;
     m.Ed.segment(r, Np) = -CselSd;
     m.bconst.segment(r, Np).setConstant(p.imx);
     r += Np;
     m.Aineq.block(r, 0, Np, Nc) = -CselSu;
     m.Aineq.block(r, Nc, Np, Np) = -INp;
-    m.Ex.block(r, 0, Np, nx) = CselSx;
-    m.Eu0.segment(r, Np) = CselSu0;
+    m.Ex.block(r, 0, Np, n) = CselSx;
     m.Ed.segment(r, Np) = CselSd;
     m.bconst.segment(r, Np).setConstant(p.imx);
     r += Np;
@@ -197,23 +221,28 @@ inline Matrices compute(const Params &p)
     r += Nc;
     m.Aineq.block(r, Nc, Np, Np) = -INp;
 
-    m.Aaug = MatrixXd::Zero(nx + 1, nx + 1);
-    m.Aaug.topLeftCorner(nx, nx) = A;
-    m.Aaug.block(0, nx, nx, 1) = Bd;
-    m.Aaug(nx, nx) = 1.0;
-    m.Baug = VectorXd::Zero(nx + 1);
-    m.Baug.head(nx) = B;
-    m.Caug = MatrixXd::Zero(2, nx + 1);
-    m.Caug(0, 0) = 1.0;
-    m.Caug(1, 2) = 1.0;
+    m.Aaug = MatrixXd::Zero(na, na);
+    m.Aaug.topLeftCorner(n, n) = As;
+    m.Aaug.block(0, n, n, 1) = Bds;
+    m.Aaug(n, n) = 1.0;
+    m.Baug = VectorXd::Zero(na);
+    m.Baug.head(n) = Bs;
+    m.Caug = MatrixXd::Zero(2, na);
+    m.Caug(0, 0) = 1.0;      
+    m.Caug(1, 2) = 1.0;      
 
-    const MatrixXd Qn = MatrixXd(p.Qndiag.asDiagonal());
+    MatrixXd Qn = MatrixXd::Zero(na, na);
+    for (int i = 0; i < 3; ++i) Qn(i, i) = p.Qndiag(i);
+    for (int i = 0; i < D; ++i) Qn(nxp + i, nxp + i) = p.Qdelay;
+    Qn(n, n) = p.Qndiag(3);
     const MatrixXd Rn = MatrixXd(p.Rndiag.asDiagonal());
+
     const MatrixXd P = filterRiccati(m.Aaug, m.Caug, Qn, Rn);
     const MatrixXd S = m.Caug * P * m.Caug.transpose() + Rn;
-    m.Lgain = m.Aaug * P * m.Caug.transpose() * S.inverse();
+    m.Mgain = P * m.Caug.transpose() * S.inverse();
+    m.Lgain = m.Aaug * m.Mgain;
 
-    if (!m.H.allFinite() || !m.Lgain.allFinite())
+    if (!m.H.allFinite() || !m.Mgain.allFinite())
         throw std::runtime_error("matrices_preparation: non-finite result");
 
     return m;

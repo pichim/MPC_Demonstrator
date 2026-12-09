@@ -7,15 +7,17 @@
 #include <vector>
 #include <algorithm>
 
-
 namespace mpc_current_ref_fixed {
     constexpr int Np  = 20;
     constexpr int Nc  = 5;
-    constexpr int NX  = 2;
-    constexpr int NXA = 3;
+    constexpr int NXP = 2;            
+    constexpr int ND  = 1;           
+    constexpr int NX  = NXP + ND;    
+    constexpr int NXA = NX + 1;      
     constexpr int NN  = 2 * Nc;
     constexpr int MM  = 2 * Np + 3 * Nc;
     constexpr int NR  = Np;
+    static_assert(ND >= 0,  "Delay must be >= 0");
     static_assert(Nc <= Np, "Control horizon must be <= prediction horizon");
     static_assert(Nc >= 2,  "Warm-start shift requires Nc >= 2");
 }
@@ -24,6 +26,8 @@ class MpcControllerCurr {
 public:
     static constexpr int Np  = mpc_current_ref_fixed::Np;
     static constexpr int Nc  = mpc_current_ref_fixed::Nc;
+    static constexpr int NXP = mpc_current_ref_fixed::NXP;
+    static constexpr int ND  = mpc_current_ref_fixed::ND;
     static constexpr int NX  = mpc_current_ref_fixed::NX;
     static constexpr int NXA = mpc_current_ref_fixed::NXA;
     static constexpr int NN  = mpc_current_ref_fixed::NN;
@@ -36,10 +40,10 @@ public:
     using VecM   = Eigen::Matrix<double, MM, 1>;
     using VecXA  = Eigen::Matrix<double, NXA, 1>;
     using VecX   = Eigen::Matrix<double, NX, 1>;
-    using VecR   = Eigen::Matrix<double, NR, 1>;       
-    using VecP   = Eigen::Matrix<double, NX + 2, 1>;    
+    using VecR   = Eigen::Matrix<double, NR, 1>;
+    using VecP   = Eigen::Matrix<double, NX + 2, 1>;
     using MatFf  = Eigen::Matrix<double, Nc, NX + 2>;
-    using MatFr  = Eigen::Matrix<double, Nc, NR>;       
+    using MatFr  = Eigen::Matrix<double, Nc, NR>;
     using MatEb  = Eigen::Matrix<double, MM, NX + 2>;
     using MatAcl = Eigen::Matrix<double, NXA, NXA>;
     using MatLg  = Eigen::Matrix<double, NXA, 1>;
@@ -59,14 +63,16 @@ public:
                   const Eigen::VectorXd& Ed_, const Eigen::VectorXd& bconst_,
                   double umx_,
                   const Eigen::MatrixXd& Aaug_, const Eigen::VectorXd& Baug_,
-                  const Eigen::MatrixXd& Caug_, const Eigen::MatrixXd& Lgain_)
+                  const Eigen::MatrixXd& Caug_, const Eigen::MatrixXd& Mgain_)
         : umx(umx_)
     {
         auto check = [](const char* name, int r, int c, int er, int ec) {
             if (r != er || c != ec)
                 throw std::invalid_argument(std::string("MpcControllerCurr: ") + name +
                     " has dimension " + std::to_string(r) + "x" + std::to_string(c) +
-                    " but expected " + std::to_string(er) + "x" + std::to_string(ec));
+                    " but expected " + std::to_string(er) + "x" + std::to_string(ec) +
+                    " for compiled-in Np=" + std::to_string(Np) + ", Nc=" + std::to_string(Nc) +
+                    ", ND=" + std::to_string(ND));
         };
 
         check("H", (int)H_.rows(), (int)H_.cols(), NN, NN);
@@ -134,20 +140,21 @@ public:
         Eb.col(NX + 1) = Ed_;
         bconst = bconst_;
 
-        if (Lgain_.rows() == 1 && Lgain_.cols() == NXA) {
-            Lgain = Lgain_.transpose();
-        } else if (Lgain_.rows() == NXA && Lgain_.cols() == 1) {
-            Lgain = Lgain_;
+        if (Mgain_.rows() == 1 && Mgain_.cols() == NXA) {
+            Mgain = Mgain_.transpose();
+        } else if (Mgain_.rows() == NXA && Mgain_.cols() == 1) {
+            Mgain = Mgain_;
         } else {
-            throw std::invalid_argument("MpcControllerCurr: Lgain must be 3x1 or 1x3");
+            throw std::invalid_argument("MpcControllerCurr: Mgain must be " + std::to_string(NXA) +
+                                        "x1 or 1x" + std::to_string(NXA));
         }
 
-        Caug   = Caug_;
-        Acl    = Aaug_ - Lgain * Caug_;
-        Aaug   = Aaug_;
-        Baug   = Baug_;
+        Caug = Caug_;
+        Aaug = Aaug_;
+        Baug = Baug_;
 
         xhat.setZero();
+        uHist.setZero();
         z_prev.setZero();
         u_prev_valid = 0.0;
         fail_count = 0;
@@ -155,11 +162,16 @@ public:
 
     struct Result {
         double u_apply;
-        VecXA xhat;
+        VecXA xhat;        
         int status;
         int iters;
         int fault;
     };
+
+    void setApplied(double u) {
+        u_prev_valid = u;
+        if (ND > 0) { uHist(ND - 1) = u; xhat(NX - 1) = u; }
+    }
 
     Result step(double ymeas, const VecR& rref) {
         Result out;
@@ -169,16 +181,30 @@ public:
         if (!z_prev.allFinite()) z_prev.setZero();
         if (!std::isfinite(u_prev_valid)) u_prev_valid = 0.0;
 
+        // x(k|k-1) with the exactly known delay states
+        VecXA xp = xhat;
+        xp.template segment<ND>(NXP) = uHist;
+
         if (!(std::isfinite(ymeas) && rref.allFinite())) {
             fallback(out);
-            out.xhat = xhat;
+            xhat = Aaug * xp + Baug * out.u_apply;
+            out.xhat = xp;
             return out;
         }
 
         const double u_old = u_prev_valid;
-        const VecXA xp = Aaug * xhat + Baug * u_old;
+
+        VecXA xf = xp + Mgain * (ymeas - (Caug * xp)(0, 0));
+        if (!xf.allFinite()) {
+            fallback(out);
+            xhat = Aaug * xp + Baug * out.u_apply;
+            out.xhat = xp;
+            return out;
+        }
+        xf.template segment<ND>(NXP) = uHist;
+
         VecP p;
-        p << xp.template head<NX>(), u_old, xp(NX);
+        p << xf.template head<NX>(), u_old, xf(NX);
 
         VecN f;
         f.template head<Nc>() = Ff * p + Fr * rref;
@@ -187,7 +213,8 @@ public:
 
         if (!f.allFinite() || !bineq.allFinite()) {
             fallback(out);
-            out.xhat = xhat;
+            xhat = Aaug * xf + Baug * out.u_apply;
+            out.xhat = xf;
             return out;
         }
 
@@ -221,13 +248,12 @@ public:
         out.status = status;
 
         u_apply = std::min(std::max(u_apply, -umx), umx);
-        u_prev_valid = u_apply;
+        commit(u_apply);
 
-        VecXA xn = Acl * xhat + Baug * u_old + Lgain * ymeas;
-        if (xn.allFinite()) xhat = xn;
+        xhat = Aaug * xf + Baug * u_apply;
 
         out.u_apply = u_apply;
-        out.xhat = xhat;
+        out.xhat = xf;
         return out;
     }
 
@@ -243,16 +269,16 @@ private:
     MatEb  Eb;
     VecM   bconst;
     MatAcl Aaug;
-    MatAcl Acl;
     VecXA  Baug;
-    MatLg  Lgain;
+    MatLg  Mgain;
     Eigen::Matrix<double, 1, NXA> Caug;
     double umx;
 
     std::vector<int>    rowPtr, uIdx, sCol;
     std::vector<double> uVal, sVal;
 
-    VecXA xhat;
+    VecXA xhat;                              
+    Eigen::Matrix<double, ND, 1> uHist;      
     VecN  z_prev;
     double u_prev_valid;
     int fail_count;
@@ -266,13 +292,19 @@ private:
     static constexpr int MAX_CONSEC_FAIL = 5;
     static constexpr double SAFE_U = 0.0;
 
+    void commit(double u) {
+        u_prev_valid = u;
+        for (int i = 0; i + 1 < ND; ++i) uHist(i) = uHist(i + 1);
+        if (ND > 0) uHist(ND - 1) = u;
+    }
+
     void fallback(Result& out) {
         fail_count++;
         double u_apply;
         if (fail_count >= MAX_CONSEC_FAIL) { u_apply = SAFE_U; out.fault = 1; }
         else u_apply = u_prev_valid;
         u_apply = std::min(std::max(u_apply, -umx), umx);
-        u_prev_valid = u_apply;
+        commit(u_apply);
         out.u_apply = u_apply;
         out.status = 0;
     }
@@ -418,6 +450,4 @@ private:
         return zGood;
     }
 };
-
-
 
