@@ -5,6 +5,7 @@
 #define TELEM_DECIM 10
 #define LINK_TIMEOUT_S 1.0
 #define USE_CSV_MATRICES 1
+#define NL_TRUN_S 10.0
 
 #include <algorithm>
 #include <atomic>
@@ -14,10 +15,12 @@
 #include <cstring>
 #include <ctime>
 #include <exception>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <mutex>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -37,6 +40,11 @@
 #include "matrices_prep_curr.hpp"
 #include <Eigen/Dense>
 
+namespace nlcsv {
+#include "mpc_solver_nl.hpp"
+}
+namespace mpcnl = nlcsv::mpcnl;
+
 namespace {
 
 enum State : int { IDLE = 0, RUNNING = 1, FAULT = 2 };
@@ -55,6 +63,7 @@ struct Config {
     int direction = 1;
     bool cycle = false;
     bool preview = false;
+    bool nl = false;
     double value = 3.0;
     double t0 = 1.0;
     bool use_csv = (USE_CSV_MATRICES != 0);
@@ -97,6 +106,7 @@ void parse_cfg_field(Config &cfg, const std::string &k, const std::string &v)
     else if (k == "dir") cfg.direction = std::stoi(v) >= 0 ? 1 : -1;
     else if (k == "ref") cfg.cycle = (v == "cycle");
     else if (k == "preview") cfg.preview = (std::stoi(v) != 0);
+    else if (k == "nl") cfg.nl = (std::stoi(v) != 0);
     else if (k == "value") cfg.value = std::stod(v);
     else if (k == "t0") cfg.t0 = std::max(0.0, std::stod(v));
     else if (k == "matrices") cfg.use_csv = (v == "csv");
@@ -267,12 +277,29 @@ std::unique_ptr<C> make_controller_mat(const mpc_prep::Matrices &m)
                                m.bconst, m.umx, m.Aaug, m.Baug, m.Caug, m.Mgain);
 }
 
+std::unique_ptr<mpcnl::MpcControllerNL> make_controller_nl(const std::string &dir, long long &period_ns)
+{
+    Eigen::MatrixXd traj  = nlcsv::loadMatrixCSV(dir + "/traj.csv").cast<double>();
+    Eigen::VectorXd Lgain = nlcsv::loadVectorCSV(dir + "/Lgain.csv").cast<double>();
+    mpcnl::Params prm = mpcnl::Params::fromMeta(nlcsv::loadCsvTable(dir + "/meta.csv"));
+    if (!(prm.Ts >= 1e-4 && prm.Ts <= 0.05))
+        throw std::runtime_error("NL Ts in meta.csv out of range (0.1 to 50 ms)");
+    period_ns = std::llround(prm.Ts * 1e9);
+    return std::make_unique<mpcnl::MpcControllerNL>(prm, traj, Lgain);
+}
+
 void run(NssSPI &spi)
 {
     const auto process_start = monotonic_ns();
     g_last_rx_ns = process_start;
-    constexpr long long period_ns = PERIOD_US * 1000LL;
+    constexpr long long base_period_ns = PERIOD_US * 1000LL;
     constexpr double Ts = PERIOD_US * 1e-6;
+    long long period_ns = base_period_ns;
+    long long telem_decim = TELEM_DECIM;
+    auto set_period = [&](long long ns) {
+        period_ns = ns;
+        telem_decim = std::max(1LL, (TELEM_DECIM * base_period_ns + ns / 2) / ns);
+    };
     auto next_release = process_start;
     uint64_t skipped = 0;
 
@@ -282,14 +309,18 @@ void run(NssSPI &spi)
     std::unique_ptr<MpcControllerCurr> ctrl_i;
     std::unique_ptr<MpcControllerCSV> ctrl_v_old;
     std::unique_ptr<MpcControllerCurrCSV> ctrl_i_old;
+    std::unique_ptr<mpcnl::MpcControllerNL> ctrl_nl;
     auto reset_all = [&]() {
         ctrl_v.reset(); ctrl_i.reset();
         ctrl_v_old.reset(); ctrl_i_old.reset();
+        ctrl_nl.reset();
+        set_period(base_period_ns);
     };
     Config run_cfg;
     planner::Reference ref;
     double theta0 = 0.0;
     bool have_theta0 = false;
+    bool nl_started = false;
     long long run_start = 0;
     uint64_t run_cycles = 0;
 
@@ -337,7 +368,13 @@ void run(NssSPI &spi)
                     run_cfg.params_curr.D  = MpcControllerCurr::ND;
                     const std::string root = g_matrix_root;
                     reset_all();
-                    if (run_cfg.mode == 1) {
+                    if (run_cfg.nl) {
+                        run_cfg.mode = 0;
+                        long long nl_period_ns = base_period_ns;
+                        ctrl_nl = make_controller_nl(root + "/mpc_nl", nl_period_ns);
+                        set_period(nl_period_ns);
+                        nl_started = false;
+                    } else if (run_cfg.mode == 1) {
                         if (run_cfg.use_csv)
                             ctrl_v_old = make_controller_csv<MpcControllerCSV>(root + "/mpc_matrices", "Lgain.csv");
                         else
@@ -371,14 +408,45 @@ void run(NssSPI &spi)
         if (state == RUNNING && (read_end - g_last_rx_ns.load()) > static_cast<long long>(LINK_TIMEOUT_S * 1e9))
             fail("Link to the GUI lost - run stopped.");
 
-        const double position = meas[2] - theta0;
+        double position = meas[2] - theta0;
         double mpc_us = 0.0;
         float setpoint = 0.0f;
         bool enabled = false;
         int mode = state == RUNNING ? run_cfg.mode : 1;
         int solver_iters = 0, solver_fault = 0;
 
-        if (state == RUNNING) {
+        if (state == RUNNING && run_cfg.nl) {
+            const double tr = (read_end - run_start) / 1e9;
+            last_pos_ref = std::nan("");
+            last_vel_ref = std::nan("");
+            if (tr >= run_cfg.t0 + NL_TRUN_S) {
+                state = IDLE;
+                g_state = IDLE;
+                reset_all();
+            }
+            else if (tr >= run_cfg.t0) {
+                if (!nl_started) {
+                    theta0 = meas[2];
+                    position = 0.0;
+                    nl_started = true;
+                }
+                const auto t0_mpc = monotonic_ns();
+                const mpcnl::MpcControllerNL::Result r = ctrl_nl->step(position);
+                mpc_us = (monotonic_ns() - t0_mpc) / 1e3;
+                solver_iters = r.iters;
+                solver_fault = r.fault;
+                if (!std::isfinite(r.u_apply)) {
+                    fail("Non-finite controller output; stopped.");
+                }
+                else {
+                    enabled = run_cycles > 0;
+                    ++run_cycles;
+                    setpoint = enabled ? std::clamp(static_cast<float>(r.u_apply), -CURRENT_LIMIT_A, CURRENT_LIMIT_A)
+                                       : 0.0f;
+                }
+            }
+        }
+        else if (state == RUNNING) {
             const double tr = (read_end - run_start) / 1e9;
             const planner::Output ro = ref.step(tr, position);
 
@@ -499,7 +567,7 @@ void run(NssSPI &spi)
         acc.fault = std::max<double>(acc.fault, solver_fault);
         acc.mpc_us = std::max(acc.mpc_us, mpc_us);
         acc.spi_us = std::max(acc.spi_us, spi_us);
-        if (++acc_n >= TELEM_DECIM) {
+        if (++acc_n >= telem_decim) {
             acc.t = (read_end - process_start) / 1e9;
             acc.pos_ref = last_pos_ref;
             acc.vel_ref = last_vel_ref;
@@ -571,6 +639,5 @@ int main(int argc, char **argv)
     }
     return status;
 }
-
 
 

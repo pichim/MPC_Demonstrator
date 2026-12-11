@@ -51,6 +51,11 @@ ETH_WAIT_S = 20.0
 
 IMX_DEFAULT = {"voltage": 1.0, "current": 1.5}
 
+NL_DELAY_S = 1.0
+NL_WARNING = ("WARNING: To avoid any damage or injury, make sure the pendulum rod and mass are correctly "
+              "mounted and can swing freely. Hold the demonstrator box firmly during the whole run.\n"
+              "The rod must hang at rest when the control starts (1 s after pressing Start).")
+
 PARAM_GROUPS = [
     ("General (both modes)", [
         ("Ts", "Sampling time Ts (s)", 1e-3, "Sampling time used to discretise the model\nPossible range: 0.1-10 ms"),
@@ -114,6 +119,12 @@ TABS = [
              ylim=(-0.1, 1.1))]),
 ]
 
+NL_SPECS = [
+    dict(title="Pendulum angle", axis="Angle (rad)", min_span=2.0, lines=[("pos", "#1f77b4", "Measured")]),
+    dict(title="Pendulum current", axis="Current (A)", ylim=(-2, 2),
+         lines=[("u", "#2ca02c", "Command"), ("i_q", "#9b59b6", "Measured")]),
+]
+
 
 class NullSource:
     busy = False
@@ -123,6 +134,7 @@ class NullSource:
 
     set_mode = set_ctrl = set_dir = set_ref = set_params = lambda self, v: None
     def start(self): self.state = "RUNNING"
+    def start_nl(self, t0): self.state = "RUNNING"
     def stop(self): self.state = "IDLE"
     def estop(self): self.state = "FAULT"
     def poll(self): return []
@@ -384,9 +396,13 @@ class PiLink(QC.QObject):
     def start(self):
         c, r, p = self._cfg, self._cfg["ref"], self._cfg["params"]
         extra = " ".join(f"{k}={v:.9g}" for k, v in p["values"].items())
-        self._send(f"CFG mode={c['mode']} ctrl={c['ctrl']} dir={c['dir']} ref={r['type']} "
+        self._send(f"CFG nl=0 mode={c['mode']} ctrl={c['ctrl']} dir={c['dir']} ref={r['type']} "
                    f"value={r['value']:.6g} t0={r['t0']:.6g} preview={1 if r['preview'] else 0} "
                    f"matrices={p['matrices']} {extra}")
+        self._send("START")
+
+    def start_nl(self, t0):
+        self._send(f"CFG nl=1 t0={t0:.6g}")
         self._send("START")
 
     def stop(self): self._send("STOP")
@@ -416,6 +432,7 @@ class MainWindow(QW.QMainWindow):
         self._last_dir = os.path.expanduser("~")
         self.autoscale = []
         self.param_edits, self.params_page, self._prev_mode = {}, None, "voltage"
+        self.tabs, self.nl_tab, self._nl_mode = None, None, False
 
         central = QW.QWidget()
         self.setCentralWidget(central)
@@ -476,6 +493,7 @@ class MainWindow(QW.QMainWindow):
         lay.addWidget(g)
 
         g = QW.QGroupBox("Controller")
+        self.ctrl_group = g
         f = QW.QFormLayout(g)
         self.ctrl, self.mode, self.ref_type = QW.QComboBox(), QW.QComboBox(), QW.QComboBox()
         self.ctrl.addItems(["Position", "Speed"])
@@ -564,9 +582,57 @@ class MainWindow(QW.QMainWindow):
         tabs = QW.QTabWidget()
         for name, specs in TABS:
             tabs.addTab(self._make_tab(specs), name)
+        self.nl_tab = self._build_nl_tab()
+        tabs.addTab(self.nl_tab, "NL pendulum")
         tabs.addTab(self._build_params_tab(), "Parameters")
         tabs.addTab(self._build_horizon_tab(), "Horizons")
+        self.tabs = tabs
+        tabs.currentChanged.connect(lambda _: self._update_enabled())
         return tabs
+
+    def _build_nl_tab(self):
+        page = QW.QWidget()
+        lay = QW.QVBoxLayout(page)
+        warn = QW.QLabel(NL_WARNING)
+        warn.setWordWrap(True)
+        warn.setStyleSheet("background:#fdebd0;color:#a04000;border:2px solid #e67e22;"
+                           "border-radius:4px;padding:8px;font-weight:bold")
+        lay.addWidget(warn)
+        h = QW.QHBoxLayout()
+        self.nl_start_btn = QW.QPushButton("Start pendulum")
+        self.nl_stop_btn = QW.QPushButton("Stop pendulum")
+        self.nl_start_btn.setToolTip(f"Starts the nonlinear MPC trajectory after a {NL_DELAY_S:g} s delay")
+        self.nl_stop_btn.setToolTip("Stops the pendulum control (back to Idle)")
+        self.nl_start_btn.setStyleSheet("QPushButton{background:#27ae60;color:white;font-weight:bold;padding:8px}"
+                                        "QPushButton:disabled{background:#a9dfbf}")
+        self.nl_stop_btn.setStyleSheet("QPushButton{font-weight:bold;padding:8px}")
+        self.nl_start_btn.clicked.connect(self.on_nl_start)
+        self.nl_stop_btn.clicked.connect(self.on_nl_stop)
+        h.addWidget(self.nl_start_btn)
+        h.addWidget(self.nl_stop_btn)
+        h.addStretch(1)
+        lay.addLayout(h)
+        lay.addWidget(self._make_tab(NL_SPECS), 1)
+        return page
+
+    def _on_nl_tab(self):
+        return self.tabs is not None and self.tabs.currentWidget() is self.nl_tab
+
+    def _nl_locked(self):
+        return self._on_nl_tab() or (self.src.state == "RUNNING" and self._nl_mode)
+
+    def on_nl_start(self):
+        ans = QW.QMessageBox.warning(self, "NL pendulum", NL_WARNING + "\n\nStart the pendulum control?",
+                                     QW.QMessageBox.Yes | QW.QMessageBox.No, QW.QMessageBox.No)
+        if ans != QW.QMessageBox.Yes:
+            return
+        self._nl_mode = True
+        self.src.start_nl(NL_DELAY_S)
+        self._update_enabled()
+
+    def on_nl_stop(self):
+        self.src.stop()
+        self._update_enabled()
 
     def _update_matrices_options(self):
         current = (self.h_vnp.value(), self.h_vnc.value(), self.h_inp.value(), self.h_inc.value())
@@ -825,13 +891,17 @@ class MainWindow(QW.QMainWindow):
         speed, cycle = self._is_speed(), self.ref_type.currentText() == "Cycle"
         connected, busy = getattr(self.src, "connected", False), getattr(self.src, "busy", False)
         building = getattr(self.src, "building", False)
+        nl_lock = self._nl_locked()
+        self.ctrl_group.setEnabled(not nl_lock)
         for w in (self.mode, self.ctrl, self.cw_btn, self.ccw_btn, self.t0):
             w.setEnabled(not running)
         if self.params_page is not None:
-            self.params_page.setEnabled(not running)
-        self.start_btn.setEnabled(not running and connected)
-        self.stop_btn.setEnabled(connected)
+            self.params_page.setEnabled(not running and not nl_lock)
+        self.start_btn.setEnabled(not running and connected and not nl_lock)
+        self.stop_btn.setEnabled(connected and not nl_lock)
         self.estop_btn.setEnabled(connected)
+        self.nl_start_btn.setEnabled(not running and connected and self._on_nl_tab())
+        self.nl_stop_btn.setEnabled(connected)
         self.ip.setEnabled(not busy and not building)
         self.link.setEnabled(not busy and not building)
         if busy and not connected:
@@ -873,6 +943,7 @@ class MainWindow(QW.QMainWindow):
         self._update_enabled()
 
     def on_start(self):
+        self._nl_mode = False
         self.src.set_mode(self.mode.currentText().lower())
         self.src.set_ctrl(self.ctrl.currentText().lower())
         self.src.set_dir(1 if self.cw_btn.isChecked() else -1)
@@ -1000,3 +1071,4 @@ if __name__ == "__main__":
 
 
 
+    
